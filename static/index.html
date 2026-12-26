@@ -1,0 +1,142 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fury</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%23d97757'/></svg>">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;background:#262624;color:#ece9e1;font:16px/1.65 system-ui}
+aside{width:250px;background:#1f1e1d;padding:14px;display:flex;flex-direction:column;gap:6px;overflow-y:auto}
+main{flex:1;display:flex;flex-direction:column;min-width:0}
+#log{flex:1;overflow-y:auto;padding:24px max(5%,calc((100% - 760px)/2))}
+button{font:inherit;color:inherit;background:none;border:0;border-radius:10px;padding:8px 12px;cursor:pointer}
+button:hover{background:#3a3936}
+.primary,.rec{background:#c96442}
+aside .chat{text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0}
+.active{background:#3a3936}
+.user{background:#141413;border-radius:16px;padding:10px 16px;margin:16px 0 16px auto;width:fit-content;max-width:80%;white-space:pre-wrap}
+.bot{margin:16px 0}.copy{font-size:13px;opacity:.6;padding:2px 8px}
+pre{background:#141413;padding:12px;border-radius:10px;overflow-x:auto}
+#welcome{text-align:center;margin-top:18vh}#welcome h1{font:400 34px Georgia,serif}
+#welcome button{border:1px solid #4a4945;margin:4px}
+footer{width:min(760px,94%);margin:0 auto 16px;background:#30302e;border:1px solid #4a4945;border-radius:20px;padding:10px}
+textarea{width:100%;resize:none;background:none;border:0;outline:0;color:inherit;font:inherit;padding:6px}
+.row{display:flex;gap:8px;align-items:center}#status{flex:1;font-size:13px;opacity:.7}
+@media(max-width:700px){aside{display:none}}
+</style>
+<aside><button class="primary" id="new">+ New chat</button><div id="list" style="display:contents"></div></aside>
+<main>
+<div id="log"></div>
+<footer><textarea id="box" rows="2" placeholder="Message Fury"></textarea>
+<div class="row"><button id="hands">Hey Fury: off</button><span id="status"></span>
+<button id="mic">🎤 Speak</button><button class="primary" id="send">Send</button></div></footer>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let chats = [], current, busy = false, recorder, hands = false, wake;
+try{ chats = JSON.parse(localStorage.getItem("fury")) || []; }catch(e){}
+function save(){ try{ localStorage.setItem("fury", JSON.stringify(chats)); }catch(e){} }
+const status = t => $("status").textContent = t;
+function el(tag, cls, text, parent){
+  const n = document.createElement(tag); n.className = cls; n.textContent = text; parent.append(n); return n;
+}
+function bubble(role, text){
+  if(role === "user") return el("div", "user", text, $("log"));
+  const n = el("div", "bot", "", $("log")); render(n, text); return n;
+}
+function render(n, text){
+  n.innerHTML = DOMPurify.sanitize(marked.parse(text));
+  el("button", "copy", "Copy", n).onclick = () => navigator.clipboard.writeText(text);
+}
+function draw(){
+  $("list").innerHTML = ""; $("log").innerHTML = "";
+  chats.forEach(c => el("button", "chat" + (c === current ? " active" : ""), c.title, $("list")).onclick =
+    () => { if(!busy){ current = c; draw(); } });
+  if(current){ current.turns.forEach(t => bubble(t.role, t.text)); return; }
+  const w = el("div", "", "", $("log")); w.id = "welcome";
+  el("h1", "", "How can I help you today?", w);
+  ["Play lo-fi music", "Explain REST APIs", "What is 17% of 4850?"].forEach(s =>
+    el("button", "", s, w).onclick = () => send(s));
+}
+async function send(text, voice){
+  text = text.trim(); if(!text || busy) return;
+  busy = true; $("box").value = "";
+  if(!current){ current = {title: text.slice(0, 32), turns: []}; chats.unshift(current); }
+  const history = current.turns.slice();
+  current.turns.push({role: "user", text}); draw();
+  const out = el("div", "bot", "Thinking...", $("log")); let full = "";
+  try{
+    const res = await fetch("/chat", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({text, history})});
+    if(!res.ok) throw new Error();
+    const reader = res.body.getReader(), decoder = new TextDecoder();
+    while(true){
+      const {done, value} = await reader.read(); if(done) break;
+      full += decoder.decode(value, {stream: true});
+      render(out, full); $("log").scrollTop = $("log").scrollHeight;
+    }
+  }catch(e){ full = "Cannot reach Fury. Check the terminal."; }
+  full = full || "Done."; render(out, full);
+  current.turns.push({role: "model", text: full}); save();
+  const end = () => { busy = false; listenForName(); };
+  if(voice){
+    const u = new SpeechSynthesisUtterance(out.textContent.replace(/Copy$/, ""));
+    u.onend = u.onerror = end; speechSynthesis.speak(u);
+  } else end();
+}
+function wav(samples, rate){
+  const v = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); str(8, "WAVEfmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, samples.length * 2, true);
+  samples.forEach((s, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 32767, true));
+  return new Blob([v], {type: "audio/wav"});
+}
+async function toggleMic(){
+  if(recorder){ recorder.stop(); return; }
+  if(busy) return;
+  speechSynthesis.cancel(); if(wake){ wake.onend = null; wake.abort(); }
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+    const parts = []; recorder = new MediaRecorder(stream);
+    recorder.ondataavailable = e => parts.push(e.data);
+    recorder.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop()); recorder = null;
+      $("mic").textContent = "🎤 Speak"; $("mic").className = ""; status("Transcribing...");
+      try{
+        const ctx = new AudioContext();
+        const audio = await ctx.decodeAudioData(await new Blob(parts).arrayBuffer());
+        const body = wav(audio.getChannelData(0), audio.sampleRate); ctx.close();
+        const res = await fetch("/transcribe", {method: "POST", headers: {"Content-Type": "audio/wav"}, body});
+        if(!res.ok) throw new Error("see the terminal");
+        const {text} = await res.json();
+        status(text ? "" : "I didn't hear anything.");
+        if(text) send(text, true); else listenForName();
+      }catch(e){ status("Mic error: " + e.message); }
+    };
+    recorder.start(); $("mic").textContent = "■ Stop"; $("mic").className = "rec"; status("Listening... click Stop when done");
+  }catch(e){ status("Mic blocked: allow it in the address bar and Windows settings."); }
+}
+function listenForName(){
+  if(!hands || busy || recorder) return;
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(!SR){ status("Hey Fury needs Chrome."); return; }
+  if(wake){ wake.onend = null; wake.abort(); }
+  wake = new SR(); wake.lang = "en-IN";
+  wake.onresult = e => { const m = e.results[0][0].transcript.match(/(?:fury|furry)[,.!]?\s*(.*)/i); if(m) send(m[1] || "Hello", true); };
+  wake.onerror = e => { if(e.error !== "no-speech"){ hands = false; $("hands").textContent = "Hey Fury: off"; status("Hey Fury failed (" + e.error + "). Try Chrome."); } };
+  wake.onend = () => setTimeout(listenForName, 300);
+  wake.start();
+}
+$("mic").onclick = toggleMic;
+$("send").onclick = () => send($("box").value);
+$("box").onkeydown = e => { if(e.key === "Enter" && !e.shiftKey){ e.preventDefault(); send($("box").value); } };
+$("new").onclick = () => { if(!busy){ current = null; draw(); } };
+$("hands").onclick = () => {
+  hands = !hands; $("hands").textContent = "Hey Fury: " + (hands ? "on" : "off"); status("");
+  if(hands) listenForName(); else if(wake) wake.abort();
+};
+draw();
+</script>
