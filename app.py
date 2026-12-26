@@ -1,94 +1,209 @@
-"""Fury web app. Run: python app.py  then use Chrome or Edge."""
-import datetime
-import threading
-import webbrowser
+import json
+import os
+import re
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote_plus
 
-import pywhatkit
-import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
+import yt_dlp
 
-MODEL = "gemini-3.5-flash-lite"  # fastest option for chat
-client = genai.Client()
-app = FastAPI()
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+HISTORY_FILE = BASE_DIR / "chat_history.json"
 
+MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
-def play_on_youtube(query: str) -> str:
-    """Play a song or video on YouTube."""
-    pywhatkit.playonyt(query)
-    return f"Playing {query}."
+app = FastAPI(title="Fury Voice Assistant")
 
-
-def search_web(query: str) -> str:
-    """Open a Google search in the browser."""
-    webbrowser.open(f"https://www.google.com/search?q={quote_plus(query)}")
-    return "Search opened."
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
-def get_time() -> str:
-    """Get the local date and time."""
-    return datetime.datetime.now().strftime("%A, %d %B %Y, %I:%M %p")
+def get_client() -> genai.Client:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
+    return genai.Client(api_key=api_key)
 
 
-def solve_math(question: str) -> str:
-    """Solve a hard maths problem by running code."""
-    return client.models.generate_content(
-        model=MODEL,
-        contents=f"Solve using code, explain briefly: {question}",
-        config=types.GenerateContentConfig(
-            tools=[types.Tool(code_execution=types.ToolCodeExecution())]),
-    ).text
+def play_on_youtube(query: str) -> dict[str, str]:
+    """Find the top YouTube match using yt-dlp without requiring a desktop GUI."""
+    search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+    opts = {
+        "quiet": True,
+        "skip_download": True,
+        "no_warnings": True,
+        "extract_flat": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch1:{query}", download=False)
+            entries = info.get("entries") or []
+            if entries:
+                video_id = entries[0].get("id")
+                title = entries[0].get("title") or query
+                if video_id:
+                    return {
+                        "title": title,
+                        "watch_url": f"https://www.youtube.com/watch?v={video_id}",
+                        "embed_url": f"https://www.youtube.com/embed/{video_id}",
+                    }
+    except Exception:
+        pass
+
+    return {
+        "title": query,
+        "watch_url": search_url,
+        "embed_url": "",
+    }
 
 
-class Turn(BaseModel):
-    role: str
-    text: str
+def current_time() -> str:
+    """Return the current local date and time."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-class Message(BaseModel):
-    text: str
-    history: list[Turn] = []
+def solve_math(expression: str) -> str:
+    """Evaluate a basic arithmetic expression safely."""
+    cleaned = expression.strip()
+    if not re.fullmatch(r"[0-9+\-*/().%\s]+", cleaned):
+        return "Unsupported math expression."
+    try:
+        result = eval(cleaned, {"__builtins__": {}}, {})
+        return str(result)
+    except Exception as exc:
+        return f"Math error: {exc}"
 
 
-@app.post("/chat")
-def reply(message: Message):
-    def stream():
-        try:
-            chat = client.chats.create(
-                model=MODEL,
-                history=[types.Content(role=t.role, parts=[types.Part(text=t.text)])
-                         for t in message.history[-20:]],
-                config=types.GenerateContentConfig(
-                    system_instruction="You are Fury, a helpful assistant. Be concise. Use Markdown.",
-                    thinking_config=types.ThinkingConfig(thinking_level="low"),
-                    tools=[play_on_youtube, search_web, get_time, solve_math]))
-            for chunk in chat.send_message_stream(message.text):
-                if chunk.text:
-                    yield chunk.text
-        except Exception as error:
-            yield f"Error: {error}"
-    return StreamingResponse(stream(), media_type="text/plain; charset=utf-8")
+def load_history() -> list[dict[str, str]]:
+    if not HISTORY_FILE.exists():
+        return []
+    try:
+        return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
 
 
-@app.post("/transcribe")
-async def transcribe(request: Request):
-    audio = types.Part.from_bytes(data=await request.body(), mime_type="audio/wav")
-    result = await client.aio.models.generate_content(
-        model=MODEL,
-        contents=["Transcribe this speech. Return only the words, nothing if silent.", audio])
-    return {"text": (result.text or "").strip()}
+def save_history(messages: list[dict[str, str]]) -> None:
+    try:
+        HISTORY_FILE.write_text(json.dumps(messages[-100:], indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+class ChatRequest(BaseModel):
+    message: str
 
 
 @app.get("/")
-def home():
-    return FileResponse(Path(__file__).parent / "static" / "index.html")
+def index() -> FileResponse:
+    html_path = STATIC_DIR / "index.html"
+    if not html_path.exists():
+        raise HTTPException(status_code=404, detail="static/index.html not found")
+    return FileResponse(html_path)
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/history")
+def get_history() -> list[dict[str, str]]:
+    return load_history()
+
+
+@app.post("/chat")
+def chat(req: ChatRequest) -> dict[str, Any]:
+    text = req.message.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    lower = text.lower()
+    if lower.startswith("play "):
+        query = text[5:].strip()
+        yt = play_on_youtube(query)
+        reply = f"Playing **{yt['title']}**: {yt['watch_url']}"
+        history = load_history()
+        history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": reply}])
+        save_history(history)
+        return {"reply": reply, "youtube": yt}
+
+    if lower.startswith("calc ") or lower.startswith("math "):
+        expr = text.split(" ", 1)[1]
+        reply = f"{expr} = {solve_math(expr)}"
+        history = load_history()
+        history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": reply}])
+        save_history(history)
+        return {"reply": reply}
+
+    try:
+        client = get_client()
+        response = client.models.generate_content(
+            model=MODEL,
+            contents=text,
+            config=types.GenerateContentConfig(
+                system_instruction=(
+                    "You are Fury, a concise helpful assistant. "
+                    f"Current time: {current_time()}."
+                )
+            ),
+        )
+        reply = response.text or "No response returned."
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    history = load_history()
+    history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": reply}])
+    save_history(history)
+    return {"reply": reply}
+
+
+@app.post("/chat/stream")
+def chat_stream(req: ChatRequest) -> StreamingResponse:
+    text = req.message.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    def event_generator():
+        chunks: list[str] = []
+        try:
+            client = get_client()
+            stream = client.models.generate_content_stream(
+                model=MODEL,
+                contents=text,
+                config=types.GenerateContentConfig(
+                    system_instruction="You are Fury, a concise helpful assistant."
+                ),
+            )
+            for chunk in stream:
+                part = getattr(chunk, "text", None)
+                if part:
+                    chunks.append(part)
+                    yield part
+        except Exception as exc:
+            yield f"\n[Error: {exc}]"
+        finally:
+            full_reply = "".join(chunks).strip()
+            if full_reply:
+                history = load_history()
+                history.extend(
+                    [{"role": "user", "content": text}, {"role": "assistant", "content": full_reply}]
+                )
+                save_history(history)
+
+    return StreamingResponse(event_generator(), media_type="text/plain; charset=utf-8")
 
 
 if __name__ == "__main__":
-    threading.Timer(1.5, webbrowser.open, ["http://127.0.0.1:8000"]).start()
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    import uvicorn
+
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run("app:app", host="0.0.0.0", port=port, reload=False)
