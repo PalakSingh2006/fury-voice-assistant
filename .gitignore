@@ -1,0 +1,6 @@
+.env
+.vscode/
+__pycache__/
+docs/
+notes.txt
+metrics.csv
