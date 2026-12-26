@@ -1,209 +1,99 @@
+"""Fury web app: Gemini first, local Ollama model when Gemini's quota runs out."""
 import json
 import os
-import re
-from datetime import datetime
 from pathlib import Path
-from typing import Any
-from urllib.parse import quote_plus
 
-from fastapi import FastAPI, HTTPException
+import httpx
+import uvicorn
+from fastapi import FastAPI
 from fastapi.responses import FileResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
-import yt_dlp
 
-BASE_DIR = Path(__file__).resolve().parent
-STATIC_DIR = BASE_DIR / "static"
-HISTORY_FILE = BASE_DIR / "chat_history.json"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+OLLAMA_URL = "http://localhost:11434/api/chat"
+OLLAMA_MODEL = "llama3.2"
 
-MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+client = genai.Client()  # reads GEMINI_API_KEY from the environment
+app = FastAPI()
+STATIC = Path(__file__).parent / "static"
 
-app = FastAPI(title="Fury Voice Assistant")
-
-if STATIC_DIR.exists():
-    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-
-def get_client() -> genai.Client:
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
-    return genai.Client(api_key=api_key)
+SYSTEM = """You are Fury, a capable, honest and friendly AI assistant, in the spirit of Claude.
+- Follow the user's instructions completely. If a request is unclear, make a sensible assumption and say what it was.
+- Match length to the question: short for simple questions, thorough for complex ones.
+- Use Markdown: name the language in code blocks, use tables for comparisons, and short headings for long answers.
+- For code, give working code and explain the key parts briefly.
+- For maths, work step by step and check the answer.
+- Never invent facts, links or sources. Say so when you are unsure.
+- You cannot play music or control the user's device. For songs and videos, give a YouTube search link: https://www.youtube.com/results?search_query=... with the words URL-encoded."""
 
 
-def play_on_youtube(query: str) -> dict[str, str]:
-    """Find the top YouTube match using yt-dlp without requiring a desktop GUI."""
-    search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
-    opts = {
-        "quiet": True,
-        "skip_download": True,
-        "no_warnings": True,
-        "extract_flat": True,
-    }
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"ytsearch1:{query}", download=False)
-            entries = info.get("entries") or []
-            if entries:
-                video_id = entries[0].get("id")
-                title = entries[0].get("title") or query
-                if video_id:
-                    return {
-                        "title": title,
-                        "watch_url": f"https://www.youtube.com/watch?v={video_id}",
-                        "embed_url": f"https://www.youtube.com/embed/{video_id}",
-                    }
-    except Exception:
-        pass
-
-    return {
-        "title": query,
-        "watch_url": search_url,
-        "embed_url": "",
-    }
+class Turn(BaseModel):
+    role: str
+    text: str
 
 
-def current_time() -> str:
-    """Return the current local date and time."""
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+class Message(BaseModel):
+    text: str
+    history: list[Turn] = []
 
 
-def solve_math(expression: str) -> str:
-    """Evaluate a basic arithmetic expression safely."""
-    cleaned = expression.strip()
-    if not re.fullmatch(r"[0-9+\-*/().%\s]+", cleaned):
-        return "Unsupported math expression."
-    try:
-        result = eval(cleaned, {"__builtins__": {}}, {})
-        return str(result)
-    except Exception as exc:
-        return f"Math error: {exc}"
+def gemini_stream(message: Message):
+    chat = client.chats.create(
+        model=GEMINI_MODEL,
+        history=[types.Content(role=t.role, parts=[types.Part(text=t.text)])
+                 for t in message.history[-40:]],
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM,
+            thinking_config=types.ThinkingConfig(thinking_level="low"),
+            tools=[types.Tool(google_search=types.GoogleSearch())]))
+    for chunk in chat.send_message_stream(message.text):
+        if chunk.text:
+            yield chunk.text
 
 
-def load_history() -> list[dict[str, str]]:
-    if not HISTORY_FILE.exists():
-        return []
-    try:
-        return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+def ollama_stream(message: Message):
+    messages = [{"role": "system", "content": SYSTEM}]
+    messages += [{"role": "assistant" if t.role == "model" else "user", "content": t.text}
+                 for t in message.history[-40:]]
+    messages.append({"role": "user", "content": message.text})
+    with httpx.stream("POST", OLLAMA_URL, timeout=None, json={
+            "model": OLLAMA_MODEL, "messages": messages, "stream": True}) as response:
+        for line in response.iter_lines():
+            if line:
+                data = json.loads(line)
+                if data.get("message", {}).get("content"):
+                    yield data["message"]["content"]
 
 
-def save_history(messages: list[dict[str, str]]) -> None:
-    try:
-        HISTORY_FILE.write_text(json.dumps(messages[-100:], indent=2), encoding="utf-8")
-    except Exception:
-        pass
-
-
-class ChatRequest(BaseModel):
-    message: str
-
-
-@app.get("/")
-def index() -> FileResponse:
-    html_path = STATIC_DIR / "index.html"
-    if not html_path.exists():
-        raise HTTPException(status_code=404, detail="static/index.html not found")
-    return FileResponse(html_path)
-
-
-@app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
-
-
-@app.get("/history")
-def get_history() -> list[dict[str, str]]:
-    return load_history()
+def quota_error(error: Exception) -> bool:
+    text = str(error)
+    return "429" in text or "RESOURCE_EXHAUSTED" in text or "quota" in text.lower()
 
 
 @app.post("/chat")
-def chat(req: ChatRequest) -> dict[str, Any]:
-    text = req.message.strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="Message cannot be empty.")
-
-    lower = text.lower()
-    if lower.startswith("play "):
-        query = text[5:].strip()
-        yt = play_on_youtube(query)
-        reply = f"Playing **{yt['title']}**: {yt['watch_url']}"
-        history = load_history()
-        history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": reply}])
-        save_history(history)
-        return {"reply": reply, "youtube": yt}
-
-    if lower.startswith("calc ") or lower.startswith("math "):
-        expr = text.split(" ", 1)[1]
-        reply = f"{expr} = {solve_math(expr)}"
-        history = load_history()
-        history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": reply}])
-        save_history(history)
-        return {"reply": reply}
-
-    try:
-        client = get_client()
-        response = client.models.generate_content(
-            model=MODEL,
-            contents=text,
-            config=types.GenerateContentConfig(
-                system_instruction=(
-                    "You are Fury, a concise helpful assistant. "
-                    f"Current time: {current_time()}."
-                )
-            ),
-        )
-        reply = response.text or "No response returned."
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    history = load_history()
-    history.extend([{"role": "user", "content": text}, {"role": "assistant", "content": reply}])
-    save_history(history)
-    return {"reply": reply}
-
-
-@app.post("/chat/stream")
-def chat_stream(req: ChatRequest) -> StreamingResponse:
-    text = req.message.strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="Message cannot be empty.")
-
-    def event_generator():
-        chunks: list[str] = []
+def reply(message: Message):
+    def stream():
         try:
-            client = get_client()
-            stream = client.models.generate_content_stream(
-                model=MODEL,
-                contents=text,
-                config=types.GenerateContentConfig(
-                    system_instruction="You are Fury, a concise helpful assistant."
-                ),
-            )
-            for chunk in stream:
-                part = getattr(chunk, "text", None)
-                if part:
-                    chunks.append(part)
-                    yield part
-        except Exception as exc:
-            yield f"\n[Error: {exc}]"
-        finally:
-            full_reply = "".join(chunks).strip()
-            if full_reply:
-                history = load_history()
-                history.extend(
-                    [{"role": "user", "content": text}, {"role": "assistant", "content": full_reply}]
-                )
-                save_history(history)
+            yield from gemini_stream(message)
+        except Exception as error:
+            if quota_error(error):
+                yield "*Gemini's daily limit is reached, so this answer is from your local model.*\n\n"
+                try:
+                    yield from ollama_stream(message)
+                except Exception as local_error:
+                    yield (f"Local model failed: {local_error}. "
+                           "Check that Ollama is installed and running.")
+            else:
+                yield f"Error: {error}"
+    return StreamingResponse(stream(), media_type="text/plain; charset=utf-8")
 
-    return StreamingResponse(event_generator(), media_type="text/plain; charset=utf-8")
+
+@app.get("/")
+def home():
+    return FileResponse(STATIC / "index.html")
 
 
 if __name__ == "__main__":
-    import uvicorn
-
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("app:app", host="0.0.0.0", port=port, reload=False)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
