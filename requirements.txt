@@ -1,5 +1,4 @@
 fastapi
 uvicorn
 google-genai
-python-multipart
-yt-dlp
+httpx
